@@ -1,0 +1,3 @@
+000-playwright-bootstrap.patch
+050-playwright-client-compat.patch
+100-camkit-persona.patch

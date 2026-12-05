@@ -1,0 +1,1321 @@
+diff --git a/Source/WebCore/Modules/mediastream/PeerConnectionBackend.cpp b/Source/WebCore/Modules/mediastream/PeerConnectionBackend.cpp
+index a20209d6d..90ac4ab26 100644
+--- a/Source/WebCore/Modules/mediastream/PeerConnectionBackend.cpp
++++ b/Source/WebCore/Modules/mediastream/PeerConnectionBackend.cpp
+@@ -32,6 +32,8 @@
+ #include "config.h"
+ #include "PeerConnectionBackend.h"
+ 
++#include "platform/camkit/CamkitPersona.h"
++
+ #if ENABLE(WEB_RTC)
+ 
+ #include "DocumentPage.h"
+@@ -699,6 +701,10 @@ void PeerConnectionBackend::newICECandidate(String&& sdp, String&& mid, unsigned
+         m_finishedGatheringCandidates = false;
+ 
+         ASSERT(!m_shouldFilterICECandidates || sdp.contains(".local"_s) || sdp.contains(" srflx "_s) || sdp.contains(" relay "_s));
++        // camkit: persona WebRTC policy (exit IP, no base addresses, block).
++        sdp = camkitRewriteIceCandidate(sdp);
++        if (sdp.isNull())
++            return;
+         auto candidate = RTCIceCandidate::create(WTF::move(sdp), WTF::move(mid), sdpMLineIndex);
+         ALWAYS_LOG(logSiteIdentifier, "Dispatching ICE event for SDP ", candidate->candidate());
+         peerConnection.dispatchEvent(RTCPeerConnectionIceEvent::create(Event::CanBubble::No, Event::IsCancelable::No, WTF::move(candidate), WTF::move(serverURL)));
+diff --git a/Source/WebCore/Modules/mediastream/RTCPeerConnection.cpp b/Source/WebCore/Modules/mediastream/RTCPeerConnection.cpp
+index fc3974cac..cda9071f6 100644
+--- a/Source/WebCore/Modules/mediastream/RTCPeerConnection.cpp
++++ b/Source/WebCore/Modules/mediastream/RTCPeerConnection.cpp
+@@ -34,6 +34,8 @@
+ #include "config.h"
+ #include "RTCPeerConnection.h"
+ 
++#include "platform/camkit/CamkitPersona.h"
++
+ #if ENABLE(WEB_RTC)
+ 
+ #include "ContextDestructionObserverInlines.h"
+@@ -1197,8 +1199,9 @@ static void updateDescription(RefPtr<RTCSessionDescription>& description, std::o
+ 
+ void RTCPeerConnection::updateDescriptions(PeerConnectionBackend::DescriptionStates&& states)
+ {
+-    updateDescription(m_currentLocalDescription, states.currentLocalDescriptionSdpType, WTF::move(states.currentLocalDescriptionSdp));
+-    updateDescription(m_pendingLocalDescription, states.pendingLocalDescriptionSdpType, WTF::move(states.pendingLocalDescriptionSdp));
++    // camkit: local descriptions carry the same candidates the page saw in icecandidate events.
++    updateDescription(m_currentLocalDescription, states.currentLocalDescriptionSdpType, camkitRewriteSdp(states.currentLocalDescriptionSdp));
++    updateDescription(m_pendingLocalDescription, states.pendingLocalDescriptionSdpType, camkitRewriteSdp(states.pendingLocalDescriptionSdp));
+     updateDescription(m_currentRemoteDescription, states.currentRemoteDescriptionSdpType, WTF::move(states.currentRemoteDescriptionSdp));
+     updateDescription(m_pendingRemoteDescription, states.pendingRemoteDescriptionSdpType, WTF::move(states.pendingRemoteDescriptionSdp));
+ 
+diff --git a/Source/WebCore/Modules/mediastream/libwebrtc/LibWebRTCPeerConnectionBackend.cpp b/Source/WebCore/Modules/mediastream/libwebrtc/LibWebRTCPeerConnectionBackend.cpp
+index 4c3ef6757..b16e1743c 100644
+--- a/Source/WebCore/Modules/mediastream/libwebrtc/LibWebRTCPeerConnectionBackend.cpp
++++ b/Source/WebCore/Modules/mediastream/libwebrtc/LibWebRTCPeerConnectionBackend.cpp
+@@ -49,6 +49,7 @@
+ #include "RealtimeOutgoingAudioSource.h"
+ #include "RealtimeOutgoingVideoSource.h"
+ #include "Settings.h"
++#include "platform/camkit/CamkitPersona.h"
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore {
+@@ -161,7 +162,12 @@ webrtc::PeerConnectionInterface::RTCConfiguration configurationFromMediaEndpoint
+     rtcConfiguration.bundle_policy = bundlePolicyfromConfiguration(configuration);
+     rtcConfiguration.rtcp_mux_policy = rtcpMuxPolicyfromConfiguration(configuration);
+ 
++    // camkit: webrtc=block ignores the page's STUN/TURN servers, so the real
++    // address never reaches a server the page chose.
++    bool blockIceServers = camkitPersonaActive() && camkitPersona().webrtcBlock;
+     for (auto& server : configuration.iceServers) {
++        if (blockIceServers)
++            break;
+         webrtc::PeerConnectionInterface::IceServer iceServer;
+         iceServer.username = server.username.utf8().data();
+         iceServer.password = server.credential.utf8().data();
+diff --git a/Source/WebCore/Modules/mediastream/libwebrtc/LibWebRTCStatsCollector.cpp b/Source/WebCore/Modules/mediastream/libwebrtc/LibWebRTCStatsCollector.cpp
+index dd86d9790..62403a94e 100644
+--- a/Source/WebCore/Modules/mediastream/libwebrtc/LibWebRTCStatsCollector.cpp
++++ b/Source/WebCore/Modules/mediastream/libwebrtc/LibWebRTCStatsCollector.cpp
+@@ -25,6 +25,8 @@
+ #include "config.h"
+ #include "LibWebRTCStatsCollector.h"
+ 
++#include "platform/camkit/CamkitPersona.h"
++
+ #if ENABLE(WEB_RTC) && USE(LIBWEBRTC)
+ 
+ #include "ContextDestructionObserverInlines.h"
+@@ -345,6 +347,10 @@ RTCStatsReport::IceCandidateStats RTCStatsReport::IceCandidateStats::convert(con
+     if (result.candidateType == RTCIceCandidateType::Prflx || result.candidateType == RTCIceCandidateType::Host)
+         result.address = { };
+ 
++    // camkit: local server-reflexive candidates show the persona's exit address.
++    if (result.type == RTCStatsReport::Type::LocalCandidate && result.candidateType == RTCIceCandidateType::Srflx && camkitPersonaActive() && !camkitPersona().webrtcPublicIP.isEmpty())
++        result.address = camkitPersona().webrtcPublicIP;
++
+     return result;
+ }
+ 
+diff --git a/Source/WebCore/Modules/webdriver/NavigatorWebDriver.cpp b/Source/WebCore/Modules/webdriver/NavigatorWebDriver.cpp
+index 68c5f822f..c1ceb300e 100644
+--- a/Source/WebCore/Modules/webdriver/NavigatorWebDriver.cpp
++++ b/Source/WebCore/Modules/webdriver/NavigatorWebDriver.cpp
+@@ -30,6 +30,7 @@
+ #include "LocalFrame.h"
+ #include "Navigator.h"
+ #include "Page.h"
++#include "platform/camkit/CamkitPersona.h"
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore {
+@@ -47,6 +48,9 @@ bool NavigatorWebDriver::isControlledByAutomation(const Navigator& navigator)
+     if (!frame || !frame->page())
+         return false;
+ 
++    // camkit: a persona is not a WebDriver session unless it says so.
++    if (auto& persona = camkitPersona(); persona.active)
++        return persona.webdriver && frame->page()->isControlledByAutomation();
+     return frame->page()->isControlledByAutomation();
+ }
+ 
+diff --git a/Source/WebCore/Sources.txt b/Source/WebCore/Sources.txt
+index 283c96974..38070453a 100644
+--- a/Source/WebCore/Sources.txt
++++ b/Source/WebCore/Sources.txt
+@@ -2403,6 +2403,7 @@ platform/KeyboardScroll.cpp
+ platform/KeyboardScrollingAnimator.cpp @cost:3
+ platform/LLVMProfiling.cpp
+ platform/LayoutUnit.cpp
++platform/camkit/CamkitPersona.cpp
+ platform/LegacySchemeRegistry.cpp
+ platform/LocalizedStrings.cpp
+ platform/LogInitialization.cpp
+diff --git a/Source/WebCore/bindings/js/WebCoreBuiltinNames.h b/Source/WebCore/bindings/js/WebCoreBuiltinNames.h
+index daa21d41b..72c80a440 100644
+--- a/Source/WebCore/bindings/js/WebCoreBuiltinNames.h
++++ b/Source/WebCore/bindings/js/WebCoreBuiltinNames.h
+@@ -470,6 +470,9 @@ namespace WebCore {
+     macro(TextTrackCue) \
+     macro(TextTrackCueGeneric) \
+     macro(ToggleEvent) \
++    macro(Touch) \
++    macro(TouchEvent) \
++    macro(TouchList) \
+     macro(TransformStream) \
+     macro(TransformStreamDefaultController) \
+     macro(TrustedHTML) \
+diff --git a/Source/WebCore/dom/Document.cpp b/Source/WebCore/dom/Document.cpp
+index 5736ce29a..59fa4e15b 100644
+--- a/Source/WebCore/dom/Document.cpp
++++ b/Source/WebCore/dom/Document.cpp
+@@ -27,6 +27,7 @@
+ 
+ #include "config.h"
+ #include "Document.h"
++#include "platform/camkit/CamkitPersona.h"
+ 
+ #include "AXIsolatedTree.h"
+ #include "AXObjectCacheInlines.h"
+@@ -11892,10 +11893,13 @@ OptionSet<AdvancedPrivacyProtections> Document::advancedPrivacyProtections() con
+     if (!mainFrameDocument)
+         return { };
+ 
++    OptionSet<AdvancedPrivacyProtections> protections;
+     if (auto* loader = mainFrameDocument->loader())
+-        return loader->advancedPrivacyProtections();
+-
+-    return { };
++        protections = loader->advancedPrivacyProtections();
++    // camkit: a persona behaves like a Safari private window (AFP on).
++    if (auto& persona = camkitPersona(); persona.active && persona.advancedFingerprintingProtection)
++        protections.add(AdvancedPrivacyProtections::FingerprintingProtections);
++    return protections;
+ }
+ 
+ std::optional<uint64_t> Document::noiseInjectionHashSalt() const
+diff --git a/Source/WebCore/dom/Touch.idl b/Source/WebCore/dom/Touch.idl
+index 5508ced3b..118fca267 100644
+--- a/Source/WebCore/dom/Touch.idl
++++ b/Source/WebCore/dom/Touch.idl
+@@ -25,8 +25,10 @@
+ 
+ // https://w3c.github.io/touch-events/#touch-interface
+ 
++// camkit: no touch interfaces without a touch screen, as Safari on a Mac.
+ [
+     Conditional=TOUCH_EVENTS,
++    EnabledBySetting=TouchEventDOMAttributesEnabled,
+     Exposed=Window
+ ] interface Touch {
+     readonly attribute double              clientX;
+diff --git a/Source/WebCore/dom/TouchEvent.idl b/Source/WebCore/dom/TouchEvent.idl
+index 863c50e8b..96f577873 100644
+--- a/Source/WebCore/dom/TouchEvent.idl
++++ b/Source/WebCore/dom/TouchEvent.idl
+@@ -25,8 +25,10 @@
+ 
+ // https://w3c.github.io/touch-events/#touchevent-interface
+ 
++// camkit: no touch interfaces without a touch screen, as Safari on a Mac.
+ [
+     Conditional=TOUCH_EVENTS,
++    EnabledBySetting=TouchEventDOMAttributesEnabled,
+     Exposed=Window
+ ] interface TouchEvent : UIEvent {
+     constructor([AtomString] DOMString type, optional TouchEventInit eventInitDict = {});
+diff --git a/Source/WebCore/dom/TouchList.idl b/Source/WebCore/dom/TouchList.idl
+index e532fc96e..9bb943b96 100644
+--- a/Source/WebCore/dom/TouchList.idl
++++ b/Source/WebCore/dom/TouchList.idl
+@@ -25,8 +25,10 @@
+ 
+ // https://w3c.github.io/touch-events/#touchlist-interface
+ 
++// camkit: no touch interfaces without a touch screen, as Safari on a Mac.
+ [
+     Conditional=TOUCH_EVENTS,
++    EnabledBySetting=TouchEventDOMAttributesEnabled,
+     Exposed=Window
+ ] interface TouchList {
+     readonly attribute unsigned long length;
+diff --git a/Source/WebCore/inspector/agents/InspectorPageAgent.cpp b/Source/WebCore/inspector/agents/InspectorPageAgent.cpp
+index fd1529060..8642a2ef5 100644
+--- a/Source/WebCore/inspector/agents/InspectorPageAgent.cpp
++++ b/Source/WebCore/inspector/agents/InspectorPageAgent.cpp
+@@ -32,6 +32,8 @@
+ #include "config.h"
+ #include "InspectorPageAgent.h"
+ 
++#include "platform/camkit/CamkitPersona.h"
++
+ #include "BackForwardController.h"
+ #include "CachedResource.h"
+ #include "Cookie.h"
+@@ -245,6 +247,13 @@ Inspector::Protocol::ErrorStringOr<void> InspectorPageAgent::goForward()
+ 
+ Inspector::Protocol::ErrorStringOr<void> InspectorPageAgent::overrideUserAgent(const String& value)
+ {
++    // camkit: the persona owns the user agent (set its version with
++    // --fingerprint-safari-version); an automation client's default UA would
++    // disagree with the HTTP header and workers.
++    if (camkitPersonaActive()) {
++        m_userAgentOverride = nullString();
++        return { };
++    }
+     m_userAgentOverride = value;
+ 
+     return { };
+@@ -1244,6 +1253,10 @@ Inspector::Protocol::ErrorStringOr<void> InspectorPageAgent::setScreenSizeOverri
+     if (height && *height <= 0)
+         return makeUnexpected("Screen height override should be a positive integer"_s);
+ 
++    // camkit: the persona owns the screen (--fingerprint-screen).
++    if (camkitPersonaActive())
++        return { };
++
+     RefPtr localMainFrame = m_inspectedPage->localMainFrame();
+     if (!localMainFrame)
+         return makeUnexpected("Main frame isn't local"_s);
+diff --git a/Source/WebCore/loader/FrameLoader.cpp b/Source/WebCore/loader/FrameLoader.cpp
+index afa48d41b..7519f6ca6 100644
+--- a/Source/WebCore/loader/FrameLoader.cpp
++++ b/Source/WebCore/loader/FrameLoader.cpp
+@@ -34,6 +34,7 @@
+ 
+ #include "config.h"
+ #include "FrameLoader.h"
++#include "platform/camkit/CamkitPersona.h"
+ 
+ #include "AXObjectCache.h"
+ #include "BackForwardCache.h"
+@@ -158,6 +159,7 @@
+ #include <wtf/SystemTracing.h>
+ #include <wtf/URL.h>
+ #include <wtf/text/CString.h>
++#include <wtf/Language.h>
+ #include <wtf/text/MakeString.h>
+ #include <wtf/text/WTFString.h>
+ #include "FrameDestructionObserverInlines.h"
+@@ -4428,6 +4430,12 @@ void FrameLoader::applyUserAgentIfNeeded(ResourceRequest& request)
+         ASSERT(!userAgent.isNull());
+         request.setHTTPUserAgent(userAgent);
+     }
++    // camkit: Safari sends navigator.language and, for a regional one, its base language.
++    if (!camkitPersona().languages.isEmpty() && !request.hasHTTPHeaderField(HTTPHeaderName::AcceptLanguage)) {
++        auto language = defaultLanguage();
++        auto dash = language.find('-');
++        request.setHTTPHeaderField(HTTPHeaderName::AcceptLanguage, dash == notFound ? language : makeString(language, ',', StringView(language).left(dash), ";q=0.9"_s));
++    }
+ }
+ 
+ bool FrameLoader::shouldInterruptLoadForXFrameOptions(const String& content, const URL& url, ResourceLoaderIdentifier requestIdentifier)
+diff --git a/Source/WebCore/page/LocalDOMWindow.cpp b/Source/WebCore/page/LocalDOMWindow.cpp
+index bc9a8263a..9ed2094d8 100644
+--- a/Source/WebCore/page/LocalDOMWindow.cpp
++++ b/Source/WebCore/page/LocalDOMWindow.cpp
+@@ -26,6 +26,7 @@
+ 
+ #include "config.h"
+ #include "LocalDOMWindow.h"
++#include "platform/camkit/CamkitPersona.h"
+ 
+ #include "BackForwardController.h"
+ #include "BarProp.h"
+@@ -1337,6 +1338,15 @@ int LocalDOMWindow::outerHeight() const
+ 
+     return view->frameRect().height();
+ #else
++    // camkit: a window without toolbars (headless) would report outer == inner,
++    // which no Safari window does; add the persona's toolbar height.
++    if (camkitPersonaActive()) {
++        int outer = static_cast<int>(page->chrome().windowRect().height());
++        int inner = innerHeight();
++        if (outer <= inner)
++            return inner + camkitPersona().windowChromeHeight;
++        return outer;
++    }
+     return static_cast<int>(page->chrome().windowRect().height());
+ #endif
+ }
+@@ -1419,7 +1429,13 @@ int LocalDOMWindow::screenX() const
+     if (!page || page->shouldApplyScreenFingerprintingProtections(*protect(document())))
+         return 0;
+ 
+-    return static_cast<int>(page->chrome().windowRect().x());
++    auto windowRect = page->chrome().windowRect();
++    // camkit: keep the window inside the persona's screen.
++    if (camkitPersonaActive()) {
++        auto screen = camkitScreen(page->deviceScaleFactor());
++        return std::clamp(static_cast<int>(windowRect.x()), 0, std::max(0, screen.availWidth - static_cast<int>(windowRect.width())));
++    }
++    return static_cast<int>(windowRect.x());
+ }
+ 
+ int LocalDOMWindow::screenY() const
+@@ -1432,7 +1448,12 @@ int LocalDOMWindow::screenY() const
+     if (!page || page->shouldApplyScreenFingerprintingProtections(*protect(document())))
+         return 0;
+ 
+-    return static_cast<int>(page->chrome().windowRect().y());
++    auto windowRect = page->chrome().windowRect();
++    if (camkitPersonaActive()) {
++        auto screen = camkitScreen(page->deviceScaleFactor());
++        return std::clamp(static_cast<int>(windowRect.y()), screen.availTop, std::max(screen.availTop, screen.availTop + screen.availHeight - outerHeight()));
++    }
++    return static_cast<int>(windowRect.y());
+ }
+ 
+ int LocalDOMWindow::scrollX() const
+diff --git a/Source/WebCore/page/LocalFrame.cpp b/Source/WebCore/page/LocalFrame.cpp
+index 28af933cf..8d1a16ca8 100644
+--- a/Source/WebCore/page/LocalFrame.cpp
++++ b/Source/WebCore/page/LocalFrame.cpp
+@@ -29,6 +29,7 @@
+ 
+ #include "config.h"
+ #include "LocalFrame.h"
++#include "platform/camkit/CamkitPersona.h"
+ 
+ #include "AdjustViewSize.h"
+ #include "AnimationTimelinesController.h"
+@@ -1205,6 +1206,11 @@ FloatSize LocalFrame::screenSize() const
+         return m_overrideScreenSize->size;
+ 
+     auto defaultSize = screenRect(protect(view()).get()).size();
++    // camkit: the persona's screen instead of the host's.
++    if (camkitPersonaActive()) {
++        auto screen = camkitScreen(page() ? protect(page())->deviceScaleFactor() : 1);
++        defaultSize = FloatSize(screen.width, screen.height);
++    }
+     RefPtr document = this->document();
+     if (!document)
+         return defaultSize;
+@@ -1395,9 +1401,13 @@ String LocalFrame::customNavigatorPlatform() const
+ 
+ OptionSet<AdvancedPrivacyProtections> LocalFrame::advancedPrivacyProtections() const
+ {
++    OptionSet<AdvancedPrivacyProtections> protections;
+     if (auto* documentLoader = loader().activeDocumentLoader())
+-        return documentLoader->advancedPrivacyProtections();
+-    return { };
++        protections = documentLoader->advancedPrivacyProtections();
++    // camkit: a persona behaves like a Safari private window (AFP on).
++    if (auto& persona = camkitPersona(); persona.active && persona.advancedFingerprintingProtection)
++        protections.add(AdvancedPrivacyProtections::FingerprintingProtections);
++    return protections;
+ }
+ 
+ bool LocalFrame::allowPrivacyProxy() const
+diff --git a/Source/WebCore/page/Page.cpp b/Source/WebCore/page/Page.cpp
+index 0a8ad0c18..ea3a845b8 100644
+--- a/Source/WebCore/page/Page.cpp
++++ b/Source/WebCore/page/Page.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include "config.h"
+ #include "Page.h"
++#include "platform/camkit/CamkitPersona.h"
+ 
+ #include "AXIsolatedTree.h"
+ #include "AXLogger.h"
+@@ -4078,7 +4079,11 @@ std::optional<uint64_t> Page::noiseInjectionHashSaltForDomain(const RegistrableD
+     if (!m_noiseInjectionHashSalts.isValidKey(domain))
+         return std::nullopt;
+ 
+-    return m_noiseInjectionHashSalts.ensure(domain, [] {
++    return m_noiseInjectionHashSalts.ensure(domain, [&] {
++        // camkit: the persona seed decides the salt, so a site sees the same
++        // noise across runs and processes for one seed.
++        if (camkitPersonaActive())
++            return camkitNoiseSaltForDomain(domain.string());
+         return cryptographicallyRandomNumber<uint64_t>();
+     }).iterator->value;
+ }
+diff --git a/Source/WebCore/page/RemoteFrame.cpp b/Source/WebCore/page/RemoteFrame.cpp
+index ef92387f0..3492c5c21 100644
+--- a/Source/WebCore/page/RemoteFrame.cpp
++++ b/Source/WebCore/page/RemoteFrame.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include "config.h"
+ #include "RemoteFrame.h"
++#include "platform/camkit/CamkitPersona.h"
+ 
+ #include "AXObjectCache.h"
+ #include "AutoplayPolicy.h"
+@@ -174,7 +175,10 @@ URL RemoteFrame::urlForConsoleLog() const
+ 
+ OptionSet<AdvancedPrivacyProtections> RemoteFrame::advancedPrivacyProtections() const
+ {
+-    return m_advancedPrivacyProtections;
++    auto protections = m_advancedPrivacyProtections;
++    if (auto& persona = camkitPersona(); persona.active && persona.advancedFingerprintingProtection)
++        protections.add(AdvancedPrivacyProtections::FingerprintingProtections);
++    return protections;
+ }
+ 
+ bool RemoteFrame::allowPrivacyProxy() const
+diff --git a/Source/WebCore/page/Screen.cpp b/Source/WebCore/page/Screen.cpp
+index f78cd1f89..b306f556a 100644
+--- a/Source/WebCore/page/Screen.cpp
++++ b/Source/WebCore/page/Screen.cpp
+@@ -30,6 +30,9 @@
+ #include "config.h"
+ #include "Screen.h"
+ 
++#include "Page.h"
++#include "platform/camkit/CamkitPersona.h"
++
+ #include "DocumentLoader.h"
+ #include "DocumentPage.h"
+ #include "DocumentQuirks.h"
+@@ -69,6 +72,12 @@ static bool shouldApplyScreenFingerprintingProtections(const LocalFrame& frame)
+     return page->shouldApplyScreenFingerprintingProtections(*document);
+ }
+ 
++static CamkitScreen camkitPersonaScreen(const LocalFrame& frame)
++{
++    RefPtr page = frame.page();
++    return camkitScreen(page ? page->deviceScaleFactor() : 1);
++}
++
+ static bool shouldFlipScreenDimensions(const LocalFrame& frame)
+ {
+     RefPtr document = frame.document();
+@@ -110,6 +119,8 @@ unsigned Screen::colorDepth() const
+         return 24;
+     if (frame->settings().webAPIStatisticsEnabled())
+         ResourceLoadObserver::singleton().logScreenAPIAccessed(*protect(frame->document()), ScreenAPIsAccessed::ColorDepth);
++    if (camkitPersonaActive())
++        return 24;
+     return static_cast<unsigned>(screenDepth(protect(frame->view()).get()));
+ }
+ 
+@@ -128,6 +139,9 @@ int Screen::availLeft() const
+     if (frame->hasScreenSizeOverride())
+         return 0;
+ 
++    if (camkitPersonaActive())
++        return 0;
++
+     return static_cast<int>(screenAvailableRect(protect(frame->view()).get()).x());
+ }
+ 
+@@ -146,6 +160,9 @@ int Screen::availTop() const
+     if (frame->hasScreenSizeOverride())
+         return 0;
+ 
++    if (camkitPersonaActive())
++        return camkitPersonaScreen(*frame).availTop;
++
+     return static_cast<int>(screenAvailableRect(protect(frame->view()).get()).y());
+ }
+ 
+@@ -164,6 +181,9 @@ int Screen::availHeight() const
+     if (frame->hasScreenSizeOverride())
+         return static_cast<int>(frame->screenSize().height());
+ 
++    if (camkitPersonaActive())
++        return camkitPersonaScreen(*frame).availHeight;
++
+     return static_cast<int>(screenAvailableRect(protect(frame->view()).get()).height());
+ }
+ 
+@@ -182,6 +202,9 @@ int Screen::availWidth() const
+     if (frame->hasScreenSizeOverride())
+         return static_cast<int>(frame->screenSize().width());
+ 
++    if (camkitPersonaActive())
++        return camkitPersonaScreen(*frame).availWidth;
++
+     return static_cast<int>(screenAvailableRect(protect(frame->view()).get()).width());
+ }
+ 
+diff --git a/Source/WebCore/platform/PlatformScreen.cpp b/Source/WebCore/platform/PlatformScreen.cpp
+index 454f2a08e..cff4f65d5 100644
+--- a/Source/WebCore/platform/PlatformScreen.cpp
++++ b/Source/WebCore/platform/PlatformScreen.cpp
+@@ -26,6 +26,8 @@
+ #include "config.h"
+ #include "PlatformScreen.h"
+ 
++#include "platform/camkit/CamkitPersona.h"
++
+ #if PLATFORM(COCOA) || PLATFORM(GTK) || (PLATFORM(WPE) && ENABLE(WPE_PLATFORM))
+ 
+ #include "ScreenProperties.h"
+@@ -144,6 +146,11 @@ std::optional<bool> screenHasTouchDeviceOverride() {
+ bool screenHasTouchDevice() {
+     if (screenHasTouchDeviceOverride())
+         return screenHasTouchDeviceOverride().value();
++    // camkit: a Mac has a mouse or trackpad (pointer: fine, hover: hover); the
++    // touch-events build would otherwise report a touch screen. Playwright's
++    // hasTouch still sets the override above.
++    if (camkitPersonaActive())
++        return false;
+     return platformScreenHasTouchDevice();
+ }
+ 
+diff --git a/Source/WebCore/platform/camkit/CamkitPersona.cpp b/Source/WebCore/platform/camkit/CamkitPersona.cpp
+new file mode 100644
+index 000000000..44e795f18
+--- /dev/null
++++ b/Source/WebCore/platform/camkit/CamkitPersona.cpp
+@@ -0,0 +1,331 @@
++/*
++ * camkit: seed-driven Safari persona. See CamkitPersona.h.
++ */
++
++#include "config.h"
++#include "platform/camkit/CamkitPersona.h"
++
++#include <array>
++#include <stdlib.h>
++#include <wtf/DateMath.h>
++#include <wtf/NeverDestroyed.h>
++#include <wtf/text/MakeString.h>
++#include <wtf/text/StringBuilder.h>
++#include <wtf/text/StringToIntegerConversion.h>
++#include <wtf/text/StringView.h>
++
++namespace WebCore {
++
++namespace {
++
++uint64_t fnv1a64(StringView text)
++{
++    uint64_t hash = 0xcbf29ce484222325ULL;
++    auto utf8 = text.utf8();
++    for (auto c : utf8.span()) {
++        hash ^= static_cast<uint8_t>(c);
++        hash *= 0x100000001b3ULL;
++    }
++    return hash;
++}
++
++uint64_t splitMix64(uint64_t x)
++{
++    x += 0x9e3779b97f4a7c15ULL;
++    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++    return x ^ (x >> 31);
++}
++
++// A value in [0, bound) drawn from the seed for one named surface, so adding a
++// surface never shifts the values of the others.
++uint32_t seededPick(uint64_t seed, ASCIILiteral surface, uint32_t bound)
++{
++    if (!bound)
++        return 0;
++    return static_cast<uint32_t>(splitMix64(seed ^ fnv1a64(StringView { surface })) % bound);
++}
++
++struct ScreenModel {
++    int width;
++    int height;
++    int menuBar;
++    unsigned weight;
++};
++
++// Point sizes macOS reports for common displays at their default scaling.
++// Notched MacBooks have a 37 pt menu bar; other displays 25 pt.
++constexpr std::array retinaScreens {
++    ScreenModel { 1470, 956, 37, 22 }, // MacBook Air 13" (M2 and later)
++    ScreenModel { 1512, 982, 37, 20 }, // MacBook Pro 14"
++    ScreenModel { 1440, 900, 25, 10 }, // MacBook Air 13" (M1)
++    ScreenModel { 1710, 1112, 37, 10 }, // MacBook Air 15"
++    ScreenModel { 1728, 1117, 37, 12 }, // MacBook Pro 16"
++    ScreenModel { 2240, 1260, 25, 8 }, // iMac 24"
++    ScreenModel { 2560, 1440, 25, 10 }, // Studio Display / 5K
++    ScreenModel { 1800, 1169, 37, 3 }, // MacBook Pro 16", "more space"
++};
++
++constexpr std::array standardScreens {
++    ScreenModel { 1920, 1080, 25, 55 },
++    ScreenModel { 2560, 1440, 25, 30 },
++    ScreenModel { 3440, 1440, 25, 8 },
++    ScreenModel { 1680, 1050, 25, 7 },
++};
++
++// Dock at the bottom: hidden, or the default size, or a little larger.
++constexpr std::array dockHeights { 0, 0, 72, 72, 72, 80 };
++
++template<size_t N>
++const ScreenModel& pickScreen(uint64_t seed, const std::array<ScreenModel, N>& models)
++{
++    unsigned total = 0;
++    for (auto& model : models)
++        total += model.weight;
++    unsigned roll = seededPick(seed, "screen"_s, total);
++    for (auto& model : models) {
++        if (roll < model.weight)
++            return model;
++        roll -= model.weight;
++    }
++    return models.front();
++}
++
++std::pair<int, int> parseSize(StringView value)
++{
++    auto x = value.find('x');
++    if (x == notFound)
++        return { 0, 0 };
++    auto w = parseInteger<int>(value.left(x));
++    auto h = parseInteger<int>(value.substring(x + 1));
++    if (!w || !h || *w <= 0 || *h <= 0)
++        return { 0, 0 };
++    return { *w, *h };
++}
++
++CamkitPersona& mutablePersona();
++
++} // namespace
++
++static CamkitPersona parsePersona(const String& serialized);
++
++namespace {
++
++CamkitPersona& mutablePersona()
++{
++    // Child processes get the persona from their XPC bootstrap message, which
++    // XPCServiceMain puts in CAMKIT_PERSONA before any WebCore code runs.
++    static NeverDestroyed<CamkitPersona> persona = [] {
++        const char* fromEnvironment = getenv("CAMKIT_PERSONA");
++        return parsePersona(fromEnvironment ? String::fromUTF8(fromEnvironment) : String());
++    }();
++    return persona;
++}
++
++} // namespace
++
++void camkitInstallPersona(const String& serialized)
++{
++    mutablePersona() = parsePersona(serialized);
++}
++
++static CamkitPersona parsePersona(const String& serialized)
++{
++    CamkitPersona persona;
++    persona.serialized = serialized;
++    persona.safariVersion = "27.1"_s;
++    if (serialized.isEmpty())
++        return persona;
++
++    for (auto line : StringView { serialized }.split('\n')) {
++        auto eq = line.find('=');
++        if (eq == notFound)
++            continue;
++        auto key = line.left(eq).trim(isASCIIWhitespace<char16_t>);
++        auto value = line.substring(eq + 1).trim(isASCIIWhitespace<char16_t>);
++        if (key == "seed"_s) {
++            persona.active = true;
++            if (auto number = parseInteger<uint64_t>(value))
++                persona.seed = *number;
++            else
++                persona.seed = fnv1a64(value);
++        } else if (key == "afp"_s)
++            persona.advancedFingerprintingProtection = value != "0"_s;
++        else if (key == "screen"_s)
++            std::tie(persona.screenWidth, persona.screenHeight) = parseSize(value);
++        else if (key == "avail"_s)
++            std::tie(persona.availWidth, persona.availHeight) = parseSize(value);
++        else if (key == "timezone"_s)
++            persona.timeZone = value.toString();
++        else if (key == "languages"_s) {
++            for (auto language : value.split(',')) {
++                auto trimmed = language.trim(isASCIIWhitespace<char16_t>);
++                if (!trimmed.isEmpty())
++                    persona.languages.append(trimmed.toString());
++            }
++        } else if (key == "safari-version"_s && !value.isEmpty())
++            persona.safariVersion = value.toString();
++        else if (key == "webdriver"_s)
++            persona.webdriver = value == "1"_s;
++        else if (key == "webrtc"_s)
++            persona.webrtcBlock = value == "block"_s;
++        else if (key == "webrtc-ip"_s)
++            persona.webrtcPublicIP = value.toString();
++        else if (key == "geolocation"_s) {
++            Vector<double, 3> numbers;
++            for (auto part : value.split(',')) {
++                bool ok = false;
++                double number = part.trim(isASCIIWhitespace<char16_t>).toDouble(ok);
++                if (!ok)
++                    break;
++                numbers.append(number);
++            }
++            if (numbers.size() >= 2 && std::abs(numbers[0]) <= 90 && std::abs(numbers[1]) <= 180) {
++                persona.hasGeolocation = true;
++                persona.latitude = numbers[0];
++                persona.longitude = numbers[1];
++                if (numbers.size() >= 3 && numbers[2] > 0)
++                    persona.geolocationAccuracy = numbers[2];
++            }
++        } else if (key == "window-chrome"_s) {
++            if (auto number = parseInteger<int>(value); number && *number >= 0 && *number <= 400)
++                persona.windowChromeHeight = *number;
++        }
++    }
++    // Before any script runs, so JSC never caches the host's zone.
++    if (!persona.timeZone.isEmpty())
++        WTF::setTimeZoneOverride(persona.timeZone);
++    return persona;
++}
++
++bool camkitPersonaIsActive()
++{
++    return camkitPersona().active;
++}
++
++const CamkitPersona& camkitPersona()
++{
++    return mutablePersona();
++}
++
++uint64_t camkitNoiseSaltForDomain(StringView registrableDomain)
++{
++    auto& persona = camkitPersona();
++    return splitMix64(persona.seed ^ splitMix64(fnv1a64(registrableDomain)));
++}
++
++CamkitScreen camkitScreen(float deviceScaleFactor)
++{
++    auto& persona = camkitPersona();
++    CamkitScreen screen;
++    int menuBar = 25;
++    if (persona.screenWidth && persona.screenHeight) {
++        screen.width = persona.screenWidth;
++        screen.height = persona.screenHeight;
++    } else {
++        auto& model = deviceScaleFactor >= 1.5f ? pickScreen(persona.seed, retinaScreens) : pickScreen(persona.seed, standardScreens);
++        screen.width = model.width;
++        screen.height = model.height;
++        menuBar = model.menuBar;
++    }
++    if (persona.availWidth && persona.availHeight) {
++        screen.availWidth = persona.availWidth;
++        screen.availHeight = persona.availHeight;
++        screen.availTop = screen.height - screen.availHeight > 0 ? std::min(menuBar, screen.height - screen.availHeight) : 0;
++        return screen;
++    }
++    int dock = dockHeights.at(seededPick(persona.seed, "dock"_s, dockHeights.size()));
++    screen.availTop = menuBar;
++    screen.availWidth = screen.width;
++    screen.availHeight = screen.height - menuBar - dock;
++    return screen;
++}
++
++String camkitSafariApplicationName()
++{
++    return makeString("Version/"_s, camkitPersona().safariVersion, " Safari/605.1.15"_s);
++}
++
++bool camkitPersonaGeolocation(double& latitude, double& longitude, double& accuracy)
++{
++    auto& persona = camkitPersona();
++    if (!persona.active || !persona.hasGeolocation)
++        return false;
++    latitude = persona.latitude;
++    longitude = persona.longitude;
++    accuracy = persona.geolocationAccuracy;
++    return true;
++}
++
++String camkitRewriteIceCandidate(const String& candidate)
++{
++    auto& persona = camkitPersona();
++    if (!persona.active || candidate.isEmpty())
++        return candidate;
++
++    // foundation component protocol priority address port typ <type> [raddr <a> rport <p>] ...
++    Vector<String> tokens = candidate.split(' ');
++    auto typ = tokens.find("typ"_s);
++    if (typ == notFound || typ + 1 >= tokens.size() || tokens.size() < 6)
++        return candidate;
++    auto& type = tokens[typ + 1];
++    bool reflexive = type == "srflx"_s || type == "prflx"_s;
++    if (persona.webrtcBlock && type != "host"_s)
++        return { };
++    if (type == "host"_s)
++        return candidate;
++
++    bool changed = false;
++    if (reflexive && !persona.webrtcPublicIP.isEmpty()) {
++        // An IPv6 reflexive address would contradict an IPv4 exit and vice versa.
++        if (tokens[4].contains(':') != persona.webrtcPublicIP.contains(':'))
++            return { };
++        if (tokens[4] != persona.webrtcPublicIP) {
++            tokens[4] = persona.webrtcPublicIP;
++            changed = true;
++        }
++    }
++    // Never expose the base (local) address of a reflexive or relayed candidate.
++    for (size_t i = typ + 2; i + 1 < tokens.size(); i += 2) {
++        if (tokens[i] == "raddr"_s && !tokens[i + 1].endsWith(".local"_s) && tokens[i + 1] != "0.0.0.0"_s) {
++            tokens[i + 1] = "0.0.0.0"_s;
++            changed = true;
++        } else if (tokens[i] == "rport"_s && tokens[i + 1] != "0"_s) {
++            tokens[i + 1] = "0"_s;
++            changed = true;
++        }
++    }
++    if (!changed)
++        return candidate;
++    StringBuilder out;
++    for (size_t i = 0; i < tokens.size(); ++i) {
++        if (i)
++            out.append(' ');
++        out.append(tokens[i]);
++    }
++    return out.toString();
++}
++
++String camkitRewriteSdp(const String& sdp)
++{
++    auto& persona = camkitPersona();
++    if (!persona.active || sdp.isEmpty() || !sdp.contains("a=candidate:"_s))
++        return sdp;
++    StringBuilder out;
++    for (auto line : StringView { sdp }.splitAllowingEmptyEntries('\n')) {
++        if (line.isEmpty())
++            continue;
++        if (line.startsWith("a=candidate:"_s)) {
++            bool carriageReturn = line.endsWith('\r');
++            auto rewritten = camkitRewriteIceCandidate((carriageReturn ? line.left(line.length() - 1) : line).toString());
++            if (rewritten.isNull())
++                continue;
++            out.append(rewritten, carriageReturn ? "\r\n"_s : "\n"_s);
++            continue;
++        }
++        out.append(line, '\n');
++    }
++    return out.toString();
++}
++
++} // namespace WebCore
+diff --git a/Source/WebCore/platform/camkit/CamkitPersona.h b/Source/WebCore/platform/camkit/CamkitPersona.h
+new file mode 100644
+index 000000000..bca38baf6
+--- /dev/null
++++ b/Source/WebCore/platform/camkit/CamkitPersona.h
+@@ -0,0 +1,93 @@
++/*
++ * camkit: seed-driven Safari persona for anti-fingerprinting.
++ *
++ * The UI process builds a persona string from its --fingerprint* arguments
++ * (see WebKit/UIProcess/Cocoa/CamkitPersonaCocoa.mm) and installs it in every
++ * process it starts, so the UI process (user agent), each web content process
++ * (DOM surfaces) and the network process see the same machine.
++ *
++ * Format: one "key=value" per line.
++ *   seed=<string>          persona seed; numeric seeds are used as is
++ *   afp=0|1                Safari Advanced Fingerprinting Protection (default 1):
++ *                          per-site canvas/audio noise and viewport-sized screen,
++ *                          as in a Safari private window
++ *   screen=WxH             screen size in CSS px (default: from the seed)
++ *   avail=WxH              available screen size (default: screen minus menu bar/dock)
++ *   timezone=<IANA>        time zone (default: host)
++ *   languages=a,b          navigator.languages and Accept-Language (default: host)
++ *   safari-version=<v>     Version/<v> in the user agent (default 27.1)
++ *   webdriver=0|1          navigator.webdriver under automation (default 0)
++ *   webrtc=default|block   default: Safari (mDNS host candidates, STUN/TURN as
++ *                          the page asks); block: page ICE servers are ignored,
++ *                          so no STUN/TURN traffic and only mDNS host candidates
++ *   webrtc-ip=<ip>         address shown in server-reflexive candidates, the
++ *                          local description and getStats (the proxy's exit IP)
++ *   geolocation=lat,lon[,accuracy]
++ *                          position served to pages under automation (default
++ *                          accuracy 35 m); permission is still the embedder's
++ *   window-chrome=<px>     with afp=0: outerHeight - innerHeight when the window
++ *                          has no toolbar of its own (headless); default 80
++ */
++
++#pragma once
++
++#include <wtf/Forward.h>
++#include <wtf/Vector.h>
++#include <wtf/text/WTFString.h>
++
++namespace WebCore {
++
++struct CamkitPersona {
++    bool active { false };
++    uint64_t seed { 0 };
++    bool advancedFingerprintingProtection { true };
++    int screenWidth { 0 };
++    int screenHeight { 0 };
++    int availWidth { 0 };
++    int availHeight { 0 };
++    String timeZone;
++    Vector<String> languages;
++    String safariVersion;
++    bool webdriver { false };
++    bool webrtcBlock { false };
++    String webrtcPublicIP;
++    bool hasGeolocation { false };
++    double latitude { 0 };
++    double longitude { 0 };
++    double geolocationAccuracy { 35 };
++    int windowChromeHeight { 80 };
++    String serialized;
++};
++
++struct CamkitScreen {
++    int width { 0 };
++    int height { 0 };
++    int availTop { 0 };
++    int availWidth { 0 };
++    int availHeight { 0 };
++};
++
++WEBCORE_EXPORT void camkitInstallPersona(const String& serialized);
++WEBCORE_EXPORT const CamkitPersona& camkitPersona();
++inline bool camkitPersonaActive() { return camkitPersona().active; }
++WEBCORE_EXPORT bool camkitPersonaIsActive();
++
++// Stable per-site noise salt: the same seed and registrable domain give the
++// same salt in every process and every run.
++WEBCORE_EXPORT uint64_t camkitNoiseSaltForDomain(StringView registrableDomain);
++
++// Persona screen for a display with the given backing scale factor.
++WEBCORE_EXPORT CamkitScreen camkitScreen(float deviceScaleFactor);
++
++WEBCORE_EXPORT String camkitSafariApplicationName();
++
++// Persona geolocation (lat, lon, accuracy in m), if one is set.
++WEBCORE_EXPORT bool camkitPersonaGeolocation(double& latitude, double& longitude, double& accuracy);
++
++// WebRTC: rewrite one ICE candidate ("candidate:..." or "a=candidate:...") for
++// the persona; a null String means drop it. Unchanged without a persona.
++WEBCORE_EXPORT String camkitRewriteIceCandidate(const String& candidate);
++// The same for every a=candidate line of a session description.
++WEBCORE_EXPORT String camkitRewriteSdp(const String& sdp);
++
++} // namespace WebCore
+diff --git a/Source/WebKit/Shared/EntryPointUtilities/Cocoa/XPCService/XPCServiceMain.mm b/Source/WebKit/Shared/EntryPointUtilities/Cocoa/XPCService/XPCServiceMain.mm
+index 2a8d8fb73..3ed9cb792 100644
+--- a/Source/WebKit/Shared/EntryPointUtilities/Cocoa/XPCService/XPCServiceMain.mm
++++ b/Source/WebKit/Shared/EntryPointUtilities/Cocoa/XPCService/XPCServiceMain.mm
+@@ -191,6 +191,10 @@ void XPCServiceEventHandler(xpc_connection_t peer)
+             } else
+                 LOG(Language, "Bootstrap message does not contain OverrideLanguages");
+ 
++            // camkit: WebCore reads the persona from here (CamkitPersona.cpp).
++            if (const char* persona = xpc_dictionary_get_string(event, "CamkitPersona"))
++                setenv("CAMKIT_PERSONA", persona, 1);
++
+ #if __has_include(<WebKitAdditions/DyldCallbackAdditions.h>) && PLATFORM(IOS)
+             register_for_dlsym_callbacks();
+ #endif
+diff --git a/Source/WebKit/SourcesCocoa.txt b/Source/WebKit/SourcesCocoa.txt
+index 9bd63968c..c37842711 100644
+--- a/Source/WebKit/SourcesCocoa.txt
++++ b/Source/WebKit/SourcesCocoa.txt
+@@ -485,6 +485,7 @@ UIProcess/Cocoa/WebPageProxyCocoa.mm @nonARC @cost:12
+ UIProcess/Cocoa/WebPasteboardProxyCocoa.mm @nonARC @cost:5
+ UIProcess/Cocoa/WebPreferencesCocoa.mm @nonARC
+ UIProcess/Cocoa/WebProcessCacheCocoa.mm @nonARC
++UIProcess/Cocoa/CamkitPersonaCocoa.mm
+ UIProcess/Cocoa/WebProcessPoolCocoa.mm @nonARC @cost:5
+ UIProcess/Cocoa/WebProcessProxyCocoa.mm @nonARC
+ UIProcess/Cocoa/WebURLSchemeHandlerCocoa.mm @nonARC
+diff --git a/Source/WebKit/UIProcess/AuxiliaryProcessProxy.cpp b/Source/WebKit/UIProcess/AuxiliaryProcessProxy.cpp
+index 02fc887d8..bd05deb96 100644
+--- a/Source/WebKit/UIProcess/AuxiliaryProcessProxy.cpp
++++ b/Source/WebKit/UIProcess/AuxiliaryProcessProxy.cpp
+@@ -66,6 +66,18 @@
+ 
+ #include "WebPageProxyMessages.h"
+ 
++#if PLATFORM(COCOA)
++// camkit: persona entry points exported by WebCore (platform/camkit/CamkitPersona.h).
++namespace WebCore {
++WEBCORE_EXPORT void camkitInstallPersona(const WTF::String&);
++WEBCORE_EXPORT bool camkitPersonaIsActive();
++WEBCORE_EXPORT WTF::String camkitSafariApplicationName();
++}
++namespace WebKit {
++WTF::String camkitPersonaFromArguments();
++}
++#endif
++
+ namespace WebKit {
+ 
+ static HashMap<IPC::Connection::UniqueID, WeakPtr<AuxiliaryProcessProxy>>& NODELETE connectionToProcessMap()
+@@ -139,6 +151,11 @@ void AuxiliaryProcessProxy::populateOverrideLanguagesLaunchOptions(ProcessLaunch
+ 
+ void AuxiliaryProcessProxy::getLaunchOptions(ProcessLauncher::LaunchOptions& launchOptions)
+ {
++#if PLATFORM(COCOA)
++    if (auto persona = camkitPersonaFromArguments(); !persona.isEmpty())
++        launchOptions.extraInitializationData.add<HashTranslatorASCIILiteral>("CamkitPersona"_s, persona);
++#endif
++
+     if (const char* userDirectorySuffix = getenv("DIRHELPER_USER_DIR_SUFFIX")) {
+         if (auto userDirectorySuffixString = String::fromUTF8(userDirectorySuffix); !userDirectorySuffixString.isNull())
+             launchOptions.extraInitializationData.add<HashTranslatorASCIILiteral>("user-directory-suffix"_s, userDirectorySuffixString);
+diff --git a/Source/WebKit/UIProcess/Cocoa/CamkitPersonaCocoa.mm b/Source/WebKit/UIProcess/Cocoa/CamkitPersonaCocoa.mm
+new file mode 100644
+index 000000000..a0ccd9739
+--- /dev/null
++++ b/Source/WebKit/UIProcess/Cocoa/CamkitPersonaCocoa.mm
+@@ -0,0 +1,100 @@
++/*
++ * camkit: build the persona from the UI process's --fingerprint* arguments.
++ * The string is installed here (user agent) and handed to every child process
++ * in its launch options (see AuxiliaryProcessProxy and XPCServiceMain).
++ */
++
++#import "config.h"
++
++#import "OverrideLanguages.h"
++#import <Foundation/Foundation.h>
++#import <wtf/NeverDestroyed.h>
++#import <wtf/text/StringBuilder.h>
++#import <wtf/text/WTFString.h>
++
++// camkit: persona entry points exported by WebCore (platform/camkit/CamkitPersona.h).
++namespace WebCore {
++WEBCORE_EXPORT void camkitInstallPersona(const WTF::String&);
++WEBCORE_EXPORT bool camkitPersonaIsActive();
++WEBCORE_EXPORT WTF::String camkitSafariApplicationName();
++}
++
++namespace WebKit {
++
++String camkitPersonaFromArguments();
++Vector<String> camkitPersonaLanguages();
++
++static Vector<String>& personaLanguages()
++{
++    static NeverDestroyed<Vector<String>> languages;
++    return languages;
++}
++
++static void appendIfPresent(StringBuilder& out, NSDictionary<NSString *, NSString *> *flags, NSString *flag, ASCIILiteral key)
++{
++    if (NSString *value = flags[flag]; value.length)
++        out.append(key, '=', String(value), '\n');
++}
++
++String camkitPersonaFromArguments()
++{
++    static NeverDestroyed<String> persona = [] {
++        NSMutableDictionary<NSString *, NSString *> *flags = [NSMutableDictionary dictionary];
++        for (NSString *argument in NSProcessInfo.processInfo.arguments) {
++            if (![argument hasPrefix:@"--"])
++                continue;
++            NSRange eq = [argument rangeOfString:@"="];
++            if (eq.location == NSNotFound)
++                continue;
++            flags[[argument substringWithRange:NSMakeRange(2, eq.location - 2)]] = [argument substringFromIndex:eq.location + 1];
++        }
++        if (!flags[@"fingerprint"]) {
++            if (NSString *seed = NSProcessInfo.processInfo.environment[@"CAMKIT_FINGERPRINT"])
++                flags[@"fingerprint"] = seed;
++        }
++        if (!flags[@"fingerprint-timezone"] && flags[@"timezone"])
++            flags[@"fingerprint-timezone"] = flags[@"timezone"];
++        if (!flags[@"fingerprint"].length)
++            return String();
++
++        StringBuilder out;
++        appendIfPresent(out, flags, @"fingerprint", "seed"_s);
++        appendIfPresent(out, flags, @"fingerprint-afp", "afp"_s);
++        appendIfPresent(out, flags, @"fingerprint-screen", "screen"_s);
++        appendIfPresent(out, flags, @"fingerprint-avail", "avail"_s);
++        appendIfPresent(out, flags, @"fingerprint-timezone", "timezone"_s);
++        appendIfPresent(out, flags, @"fingerprint-languages", "languages"_s);
++        appendIfPresent(out, flags, @"fingerprint-safari-version", "safari-version"_s);
++        appendIfPresent(out, flags, @"fingerprint-webdriver", "webdriver"_s);
++        appendIfPresent(out, flags, @"fingerprint-webrtc", "webrtc"_s);
++        appendIfPresent(out, flags, @"fingerprint-webrtc-ip", "webrtc-ip"_s);
++        appendIfPresent(out, flags, @"fingerprint-geolocation", "geolocation"_s);
++        appendIfPresent(out, flags, @"fingerprint-window-chrome", "window-chrome"_s);
++        String result = out.toString();
++        WebCore::camkitInstallPersona(result);
++
++        // navigator.languages and Accept-Language in every child process.
++        if (NSString *languages = flags[@"fingerprint-languages"]; languages.length) {
++            Vector<String> list;
++            for (NSString *language in [languages componentsSeparatedByString:@","]) {
++                NSString *trimmed = [language stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
++                if (trimmed.length)
++                    list.append(trimmed);
++            }
++            if (!list.isEmpty()) {
++                personaLanguages() = list;
++                setOverrideLanguages(WTF::move(list));
++            }
++        }
++        return result;
++    }();
++    return persona;
++}
++
++Vector<String> camkitPersonaLanguages()
++{
++    camkitPersonaFromArguments();
++    return personaLanguages();
++}
++
++} // namespace WebKit
+diff --git a/Source/WebKit/UIProcess/InspectorPlaywrightAgent.cpp b/Source/WebKit/UIProcess/InspectorPlaywrightAgent.cpp
+index 635da5eda..b47a22de9 100644
+--- a/Source/WebKit/UIProcess/InspectorPlaywrightAgent.cpp
++++ b/Source/WebKit/UIProcess/InspectorPlaywrightAgent.cpp
+@@ -75,6 +75,11 @@
+ 
+ using namespace Inspector;
+ 
++// camkit: exported by WebCore (platform/camkit/CamkitPersona.h).
++namespace WebCore {
++WEBCORE_EXPORT bool camkitPersonaGeolocation(double& latitude, double& longitude, double& accuracy);
++}
++
+ namespace WebKit {
+ 
+ class InspectorPlaywrightAgent::PageProxyChannel : public FrontendChannel {
+@@ -135,15 +140,20 @@ public:
+     OverridenGeolocationProvider()
+         : m_position(WebGeolocationPosition::create(WebCore::GeolocationPositionData()))
+     {
++        // camkit: the persona's position until the client sets one.
++        m_fromPersona = WebCore::camkitPersonaGeolocation(m_latitude, m_longitude, m_accuracy);
+     }
+ 
+     void setPosition(const Ref<WebGeolocationPosition>& position) {
+         m_position = position;
++        m_fromPersona = false;
+     }
+ 
+ private:
+     void startUpdating(WebGeolocationManagerProxy& proxy) override
+     {
++        if (m_fromPersona)
++            m_position = WebGeolocationPosition::create(WebCore::GeolocationPositionData(WallTime::now().secondsSinceEpoch().value(), m_latitude, m_longitude, m_accuracy));
+         proxy.providerDidChangePosition(&m_position.get());
+     }
+ 
+@@ -156,6 +166,10 @@ private:
+     }
+ 
+     Ref<WebGeolocationPosition> m_position;
++    bool m_fromPersona { false };
++    double m_latitude { 0 };
++    double m_longitude { 0 };
++    double m_accuracy { 0 };
+ };
+ 
+ namespace {
+diff --git a/Source/WebKit/UIProcess/Launcher/cocoa/ProcessLauncherCocoa.mm b/Source/WebKit/UIProcess/Launcher/cocoa/ProcessLauncherCocoa.mm
+index 9959b704c..a4b1204f9 100644
+--- a/Source/WebKit/UIProcess/Launcher/cocoa/ProcessLauncherCocoa.mm
++++ b/Source/WebKit/UIProcess/Launcher/cocoa/ProcessLauncherCocoa.mm
+@@ -376,6 +376,11 @@ void ProcessLauncher::tryFinishLaunchingProcess(ASCIILiteral name, Function<void
+         xpc_dictionary_set_value(bootstrapMessage.get(), "OverrideLanguages", languages.get());
+     }
+ 
++    // camkit: the persona travels in the bootstrap message (see XPCServiceMain).
++    auto personaIterator = m_launchOptions.extraInitializationData.find<HashTranslatorASCIILiteral>("CamkitPersona"_s);
++    if (personaIterator != m_launchOptions.extraInitializationData.end())
++        xpc_dictionary_set_string(bootstrapMessage.get(), "CamkitPersona", personaIterator->value.utf8().data());
++
+ #if PLATFORM(IOS_FAMILY) && !USE(EXTENSIONKIT)
+         // Clients that set these environment variables explicitly do not have the values automatically forwarded by libxpc.
+         auto containerEnvironmentVariables = adoptOSObject(xpc_dictionary_create(nullptr, nullptr, 0));
+diff --git a/Source/WebKit/UIProcess/WebProcessPool.cpp b/Source/WebKit/UIProcess/WebProcessPool.cpp
+index 18eaefd6a..5264f0a23 100644
+--- a/Source/WebKit/UIProcess/WebProcessPool.cpp
++++ b/Source/WebKit/UIProcess/WebProcessPool.cpp
+@@ -178,6 +178,12 @@
+ #define WEBPROCESSPOOL_RELEASE_LOG_STATIC(channel, fmt, ...) RELEASE_LOG(channel, "WebProcessPool::" fmt, ##__VA_ARGS__)
+ #define WEBPROCESSPOOL_RELEASE_LOG_ERROR(channel, fmt, ...) RELEASE_LOG_ERROR(channel, "%p - WebProcessPool::" fmt, static_cast<void*>(this), ##__VA_ARGS__)
+ 
++#if PLATFORM(COCOA)
++namespace WebKit {
++Vector<String> camkitPersonaLanguages();
++}
++#endif
++
+ namespace WebKit {
+ using namespace WebCore;
+ 
+@@ -277,6 +283,11 @@ WebProcessPool::WebProcessPool(API::ProcessPoolConfiguration& configuration)
+     , m_ipcTester(IPCTester::create())
+ #endif
+ {
++#if PLATFORM(COCOA)
++    // camkit: the persona's languages, unless the embedder chose some.
++    if (auto languages = camkitPersonaLanguages(); !languages.isEmpty() && m_configuration->overrideLanguages().isEmpty())
++        m_configuration->setOverrideLanguages(WTF::move(languages));
++#endif
+     static auto s_needsGlobalStaticInitialization = NeedsGlobalStaticInitialization::Yes;
+     auto needsGlobalStaticInitialization = std::exchange(s_needsGlobalStaticInitialization, NeedsGlobalStaticInitialization::No);
+     if (needsGlobalStaticInitialization == NeedsGlobalStaticInitialization::Yes) {
+diff --git a/Source/WebKit/UIProcess/mac/WebPageProxyMac.mm b/Source/WebKit/UIProcess/mac/WebPageProxyMac.mm
+index 78ef641b2..fd5b53d99 100644
+--- a/Source/WebKit/UIProcess/mac/WebPageProxyMac.mm
++++ b/Source/WebKit/UIProcess/mac/WebPageProxyMac.mm
+@@ -135,6 +135,16 @@
+ 
+ #import <pal/mac/QuickLookUISoftLink.h>
+ 
++// camkit: persona entry points exported by WebCore (platform/camkit/CamkitPersona.h).
++namespace WebCore {
++WEBCORE_EXPORT void camkitInstallPersona(const WTF::String&);
++WEBCORE_EXPORT bool camkitPersonaIsActive();
++WEBCORE_EXPORT WTF::String camkitSafariApplicationName();
++}
++namespace WebKit {
++WTF::String camkitPersonaFromArguments();
++}
++
+ namespace WebKit {
+ using namespace WebCore;
+ 
+@@ -164,6 +174,9 @@ String WebPageProxy::userAgentForURL(const URL&)
+ 
+ String WebPageProxy::standardUserAgent(const String& applicationNameForUserAgent)
+ {
++    // camkit: claim the persona's Safari when the embedder names no application.
++    if (!camkitPersonaFromArguments().isEmpty() && applicationNameForUserAgent.isEmpty())
++        return standardUserAgentWithApplicationName(WebCore::camkitSafariApplicationName());
+     return standardUserAgentWithApplicationName(applicationNameForUserAgent);
+ }
+ 
+diff --git a/Source/WebKit/WebProcess/WebPage/WebPage.cpp b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+index 5f4da25bd..06ec83f9e 100644
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+@@ -516,6 +516,13 @@
+ #include <WebKitAdditions/WebPreferencesDefaultValuesAdditions.h>
+ #endif
+ 
++// camkit: persona entry points exported by WebCore (platform/camkit/CamkitPersona.h).
++namespace WebCore {
++WEBCORE_EXPORT void camkitInstallPersona(const WTF::String&);
++WEBCORE_EXPORT bool camkitPersonaIsActive();
++WEBCORE_EXPORT WTF::String camkitSafariApplicationName();
++}
++
+ namespace WebKit {
+ using namespace WebCore;
+ 
+@@ -5293,6 +5300,10 @@ void WebPage::updatePreferences(const WebPreferencesStore& store)
+ 
+     updateSettingsGenerated(store, settings);
+ 
++    // camkit: Safari only exposes fonts that ship with macOS.
++    if (WebCore::camkitPersonaIsActive())
++        settings.setShouldAllowUserInstalledFonts(false);
++
+ #if !PLATFORM(GTK) && !PLATFORM(WIN) && !PLATFORM(PLAYSTATION) && !PLATFORM(WPE)
+     if (!settings.acceleratedCompositingEnabled()) {
+         WEBPAGE_RELEASE_LOG(Layers, "updatePreferences: acceleratedCompositingEnabled setting was false. WebKit cannot function in this mode; changing setting to true");
+diff --git a/Source/WebKit/WebProcess/WebProcess.cpp b/Source/WebKit/WebProcess/WebProcess.cpp
+index 77b6e8e0c..65dc6724d 100644
+--- a/Source/WebKit/WebProcess/WebProcess.cpp
++++ b/Source/WebKit/WebProcess/WebProcess.cpp
+@@ -295,6 +295,11 @@ static const Seconds nonVisibleProcessEarlyMemoryCleanupDelay { 10_s };
+ static const Seconds nonVisibleProcessMemoryCleanupDelay { 120_s };
+ #endif
+ 
++// camkit: exported by WebCore (platform/camkit/CamkitPersona.h).
++namespace WebCore {
++WEBCORE_EXPORT bool camkitPersonaIsActive();
++}
++
+ namespace WebKit {
+ using namespace WebCore;
+ 
+@@ -493,6 +498,9 @@ static void scheduleLogMemoryStatistics(LogMemoryStatisticsReason reason)
+ 
+ void WebProcess::initializeWebProcess(WebProcessCreationParameters&& parameters, CompletionHandler<void(ProcessIdentity)>&& completionHandler)
+ {
++    // camkit: load the persona (and its time zone) before any script runs.
++    WebCore::camkitPersonaIsActive();
++
+     TraceScope traceScope(InitializeWebProcessStart, InitializeWebProcessEnd);
+     // Reply immediately so that the identity is available as soon as possible.
+     completionHandler(ProcessIdentity { ProcessIdentity::CurrentProcess });
