@@ -1,0 +1,13 @@
+# Pinned upstreams. Scripts read these KEY=VALUE lines; edit here to move versions.
+
+# WebKit revision Playwright's patch is written against
+# (microsoft/playwright browser_patches/webkit/UPSTREAM_CONFIG.sh).
+WEBKIT_REMOTE=https://github.com/WebKit/WebKit.git
+WEBKIT_REVISION=4d05d732e5a84f32675bef4cc135a2e7a9269a87
+
+# Playwright commit the bootstrap patch and embedder were vendored from (Apache-2.0).
+PLAYWRIGHT_COMMIT=c623920f90f0d65cfd0ff4f0ad3e2d5ac5be788f
+
+# Playwright client that drives this build (tools/playwright_selftest.mjs). 1.62 and
+# later send the PushAPIEnabled setting, which patches/050 adds to the July pin.
+PLAYWRIGHT_CLIENT=1.62.0
