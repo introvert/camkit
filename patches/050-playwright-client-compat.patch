@@ -1,0 +1,30 @@
+diff --git a/Source/JavaScriptCore/inspector/protocol/Page.json b/Source/JavaScriptCore/inspector/protocol/Page.json
+index 1cec5a9de..b384ce3d6 100644
+--- a/Source/JavaScriptCore/inspector/protocol/Page.json
++++ b/Source/JavaScriptCore/inspector/protocol/Page.json
+@@ -28,7 +28,8 @@
+                 "FullScreenEnabled",
+                 "InputTypeMonthEnabled",
+                 "InputTypeWeekEnabled",
+-                "FixedBackgroundsPaintRelativeToDocument"
++                "FixedBackgroundsPaintRelativeToDocument",
++                "PushAPIEnabled"
+             ]
+         },
+         {
+diff --git a/Source/WebCore/inspector/agents/InspectorPageAgent.cpp b/Source/WebCore/inspector/agents/InspectorPageAgent.cpp
+index b79f19f29..fd1529060 100644
+--- a/Source/WebCore/inspector/agents/InspectorPageAgent.cpp
++++ b/Source/WebCore/inspector/agents/InspectorPageAgent.cpp
+@@ -329,6 +329,11 @@ Inspector::Protocol::ErrorStringOr<void> InspectorPageAgent::overrideSetting(Ins
+         inspectedPageSettings.setFixedBackgroundsPaintRelativeToDocument(value.value_or(false));
+         return { };
+ 
++    case Inspector::Protocol::Page::Setting::PushAPIEnabled:
++        // Sent by Playwright clients 1.62 and later.
++        inspectedPageSettings.setPushAPIEnabled(value.value_or(false));
++        return { };
++
+ #if ENABLE(POINTER_LOCK)
+     case Inspector::Protocol::Page::Setting::PointerLockEnabled:
+         inspectedPageSettings.setPointerLockEnabled(value.value_or(false));
